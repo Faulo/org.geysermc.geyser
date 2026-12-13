@@ -23,11 +23,33 @@
 
 package org.geysermc.geyser.platform.fabric.command;
 
+import com.mojang.brigadier.arguments.ArgumentType;
+import com.mojang.brigadier.arguments.BoolArgumentType;
+import com.mojang.brigadier.arguments.DoubleArgumentType;
+import com.mojang.brigadier.arguments.FloatArgumentType;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.LongArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.builder.ArgumentBuilder;
+import com.mojang.brigadier.builder.RequiredArgumentBuilder;
+import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.tree.ArgumentCommandNode;
 import com.mojang.brigadier.tree.CommandNode;
 import me.lucko.fabric.api.permissions.v0.Permissions;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.permission.v1.PermissionContext;
+import net.fabricmc.fabric.api.permission.v1.PermissionPredicates;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.arguments.BooleanArgument;
+import net.minecraft.commands.arguments.DoubleArgument;
+import net.minecraft.commands.arguments.FloatArgument;
+import net.minecraft.commands.arguments.IntegerArgument;
+import net.minecraft.commands.arguments.LongArgument;
+import net.minecraft.commands.arguments.SerializableArgument;
+import net.minecraft.commands.arguments.StringArgument;
+import net.minecraft.commands.suggestions.ServerOnlyCustomSuggestion;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.Permission;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.incendo.cloud.Command;
@@ -43,7 +65,10 @@ import org.incendo.cloud.internal.CommandRegistrationHandler;
 import org.incendo.cloud.suggestion.SuggestionFactory;
 
 import java.util.Set;
+import java.util.Map;
+import java.util.IdentityHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 
 import static org.incendo.cloud.brigadier.util.BrigadierUtil.buildRedirect;
 
@@ -53,7 +78,7 @@ import static org.incendo.cloud.brigadier.util.BrigadierUtil.buildRedirect;
  * cloud-minecraft-modded Fabric command managers (revision f0000cae46482292fed08c696c06b535e1b6e7a7).
  */
 public final class GeyserFabricCommandManager<C> extends CommandManager<C>
-        implements BrigadierManagerHolder<C, CommandSourceStack>, SenderMapperHolder<CommandSourceStack, C> {
+    implements BrigadierManagerHolder<C, CommandSourceStack>, SenderMapperHolder<CommandSourceStack, C> {
     private final SenderMapper<CommandSourceStack, C> senderMapper;
     private final CloudBrigadierManager<C, CommandSourceStack> brigadierManager;
     private final SuggestionFactory<C, ? extends TooltipSuggestion> suggestionFactory;
@@ -74,13 +99,95 @@ public final class GeyserFabricCommandManager<C> extends CommandManager<C>
             for (Command<C> command : registrationHandler.commands) {
                 var component = command.rootComponent();
                 CommandNode<CommandSourceStack> node = brigadierManager.literalBrigadierNodeFactory().createNode(
-                        component.name(), command, new CloudBrigadierCommand<>(this, brigadierManager));
+                    component.name(), command, new CloudBrigadierCommand<>(this, brigadierManager));
+                node = nativeNode(node);
                 dispatcher.getRoot().addChild(node);
                 for (String alias : component.alternativeAliases()) {
                     dispatcher.getRoot().addChild(buildRedirect(alias, node));
                 }
             }
         });
+    }
+
+    private static <T> ArgumentType<T> nativeArgument(ArgumentType<T> argument) {
+        ArgumentType<?> converted = switch (argument) {
+            case StringArgumentType string -> switch (string.getType()) {
+                case SINGLE_WORD -> StringArgument.word();
+                case QUOTABLE_PHRASE -> StringArgument.string();
+                case GREEDY_PHRASE -> StringArgument.greedyString();
+            };
+            case IntegerArgumentType integer -> IntegerArgument.integer(integer.getMinimum(), integer.getMaximum());
+            case LongArgumentType number -> LongArgument.longArg(number.getMinimum(), number.getMaximum());
+            case FloatArgumentType number -> FloatArgument.floatArg(number.getMinimum(), number.getMaximum());
+            case DoubleArgumentType number -> DoubleArgument.doubleArg(number.getMinimum(), number.getMaximum());
+            case BoolArgumentType ignored -> BooleanArgument.bool();
+            case SerializableArgument.BrigadierWrapper<?> ignored -> argument;
+            default -> throw new IllegalArgumentException("Unsupported command argument: " + argument);
+        };
+        @SuppressWarnings("unchecked")
+        ArgumentType<T> result = (ArgumentType<T>) converted;
+        return result;
+    }
+
+    private static CommandNode<CommandSourceStack> nativeNode(CommandNode<CommandSourceStack> node) {
+        return nativeNode(node, new IdentityHashMap<>());
+    }
+
+    private static CommandNode<CommandSourceStack> nativeNode(CommandNode<CommandSourceStack> node,
+                                                              Map<CommandNode<CommandSourceStack>, CommandNode<CommandSourceStack>> converted) {
+        CommandNode<CommandSourceStack> existing = converted.get(node);
+        if (existing != null) {
+            return existing;
+        }
+        ArgumentBuilder<CommandSourceStack, ?> builder;
+        if (node instanceof ArgumentCommandNode<CommandSourceStack, ?> argument) {
+            var nativeBuilder = RequiredArgumentBuilder.<CommandSourceStack, Object>argument(
+                argument.getName(), nativeArgument(castArgument(argument.getType())));
+            var suggestions = argument.getCustomSuggestions();
+            if (suggestions != null) {
+                ServerOnlyCustomSuggestion serverSuggestions = (server, context, output) -> {
+                    CommandSourceStack source = context.getSource().entity() instanceof ServerPlayer player
+                        ? player.createCommandSourceStack() : server.createCommandSourceStack();
+                    source = source.withPermission(context.getSource().permissions())
+                        .withPosition(context.getSource().position());
+                    return suggestions.getSuggestions(copySource(context, source), output);
+                };
+                nativeBuilder.suggests(serverSuggestions.toBrigadier());
+            }
+            nativeBuilder.executes(argument.getCommand());
+            builder = nativeBuilder;
+        } else {
+            builder = node.createBuilder();
+        }
+        builder.requires(nativeRequirement(node.getRequirement()));
+        if (node.getRedirect() != null) {
+            builder.forward(nativeNode(node.getRedirect(), converted), node.getRedirectModifier(), node.isFork());
+        }
+        CommandNode<CommandSourceStack> result = builder.build();
+        converted.put(node, result);
+        for (CommandNode<CommandSourceStack> child : node.getChildren()) {
+            result.addChild(nativeNode(child, converted));
+        }
+        return result;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ArgumentType<Object> castArgument(ArgumentType<?> argument) {
+        return (ArgumentType<Object>) argument;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static Predicate<CommandSourceStack> nativeRequirement(Predicate<CommandSourceStack> requirement) {
+        // Fabric carries the original source through execution, parsing, and suggestion contexts.
+        return (Predicate) PermissionPredicates.custom(context -> {
+            CommandSourceStack source = context.get(PermissionContext.COMMAND_SOURCE_STACK);
+            return source != null && requirement.test(source);
+        }, false);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static CommandContext<CommandSourceStack> copySource(CommandContext<?> context, CommandSourceStack source) {
+        return ((CommandContext) context).copyFor(source);
     }
 
     @Override
@@ -96,7 +203,7 @@ public final class GeyserFabricCommandManager<C> extends CommandManager<C>
             return Permissions.check(source, permission, source.getServer().operatorUserPermissions().level());
         }
         return source.permissions().hasPermission(
-                new Permission.HasCommandLevel(source.getServer().operatorUserPermissions().level()));
+            new Permission.HasCommandLevel(source.getServer().operatorUserPermissions().level()));
     }
 
     @Override
