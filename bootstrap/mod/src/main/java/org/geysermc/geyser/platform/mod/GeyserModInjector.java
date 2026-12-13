@@ -92,13 +92,8 @@ public class GeyserModInjector extends GeyserInjector {
                     @Override
                     protected void initChannel(@NonNull Channel ch) throws Exception {
                         initChannel.invoke(childHandler, ch);
-
-                        int index = ch.pipeline().names().indexOf("encoder");
-                        String baseName = index != -1 ? "encoder" : "outbound_config";
-
-                        if (bootstrap.config().advanced().java().disableCompression()) {
-                            ch.pipeline().addAfter(baseName, "geyser-compression-disabler", new GeyserModCompressionDisabler());
-                        }
+                        // Since 26.4, compression is negotiated through login options.
+                        // Preserve the setup packet so both ends apply the same options.
                     }
                 })
                 // Set to MAX_PRIORITY as MultithreadEventLoopGroup#newDefaultThreadFactory which DefaultEventLoopGroup implements does by default
