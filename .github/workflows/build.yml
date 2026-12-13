@@ -14,7 +14,7 @@ on:
       - '.gitignore'
       - 'CONTRIBUTING.md'
       - 'LICENSE'
-      - 'Jenkinsfile '
+      - 'Jenkinsfile.groovy '
       - 'README.md'
 
 concurrency:
