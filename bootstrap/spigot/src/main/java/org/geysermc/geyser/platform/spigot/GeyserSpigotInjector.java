@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2022 GeyserMC. http://geysermc.org
+ * Copyright (c) 2019-2026 GeyserMC. http://geysermc.org
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -117,18 +117,6 @@ public class GeyserSpigotInjector extends GeyserInjector {
         Method initChannel = childHandler.getClass().getDeclaredMethod("initChannel", Channel.class);
         initChannel.setAccessible(true);
 
-        // Modern Java login negotiation requires preserving the compression setup packet.
-        boolean modernCompressionProtocol;
-        try {
-            Class.forName("net.minecraft.network.protocol.login.ClientboundSetupCompressionPacket",
-                    false, serverClazz.getClassLoader());
-            modernCompressionProtocol = true;
-        } catch (ClassNotFoundException e) {
-            modernCompressionProtocol = false;
-        }
-
-        final boolean useLegacyCompressionDisabler = !modernCompressionProtocol;
-
         ChannelFuture channelFuture = (new ServerBootstrap()
                 .channel(LocalServerChannelWrapper.class)
                 .childHandler(new ChannelInitializer<>() {
@@ -139,10 +127,12 @@ public class GeyserSpigotInjector extends GeyserInjector {
                         int index = ch.pipeline().names().indexOf("encoder");
                         String baseName = index != -1 ? "encoder" : "outbound_config";
 
-                        if (useLegacyCompressionDisabler
-                                && bootstrap.config().advanced().java().disableCompression()
-                                && GeyserSpigotCompressionDisabler.ENABLED) {
-                            ch.pipeline().addAfter(baseName, "geyser-compression-disabler", new GeyserSpigotCompressionDisabler());
+                        if (bootstrap.config().advanced().java().disableCompression()) {
+                            if (GeyserSpigotLoginCompressionDisabler.SUPPORTED) {
+                                ch.pipeline().addBefore("packet_handler", "geyser-compression-disabler", new GeyserSpigotLoginCompressionDisabler());
+                            } else if (GeyserSpigotCompressionDisabler.ENABLED) {
+                                ch.pipeline().addAfter(baseName, "geyser-compression-disabler", new GeyserSpigotCompressionDisabler());
+                            }
                         }
                     }
                 })
